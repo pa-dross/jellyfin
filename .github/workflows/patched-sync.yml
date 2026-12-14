@@ -1,0 +1,135 @@
+name: Sync upstream release
+
+# Brings a new Jellyfin release into `patched`, through an auto-merging PR.
+# The PR is then checked and published by patched-image.yml.
+#
+# Needs secret PATCH_PR_TOKEN: fine-grained token on this repository with
+# Contents, Pull requests and Workflows read/write. GITHUB_TOKEN cannot push
+# upstream changes to .github/workflows, and a PR it opens triggers no checks.
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Upstream version to merge, e.g. 12.5 (empty: latest release)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patched-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/jellyfin/jellyfin.git
+  BASE: patched
+
+jobs:
+  sync:
+    if: github.repository == 'pa-dross/jellyfin'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check token
+        env:
+          GH_TOKEN: ${{ secrets.PATCH_PR_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "::error::PATCH_PR_TOKEN is not set"; exit 1; fi
+
+      - name: Checkout patched branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE }}
+          fetch-depth: 0
+          token: ${{ secrets.PATCH_PR_TOKEN }}
+
+      # ── Step 1: which release do we want? ──────────────────────────────
+      # The version typed by hand, otherwise the latest upstream release.
+      - name: Find target release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.PATCH_PR_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            tag="v${INPUT_VERSION#v}"
+          else
+            tag=$(gh api repos/jellyfin/jellyfin/releases/latest --jq .tag_name)
+          fi
+
+          git fetch --no-tags "$UPSTREAM" "refs/tags/$tag:refs/tags/$tag"
+          echo "Target release: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # ── Step 2: is there anything to do? ───────────────────────────────
+      #   release already in `patched`   -> nothing to do
+      #   sync/<tag> branch already open -> its PR is pending, nothing to do
+      - name: Check if already done
+        id: todo
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          if git merge-base --is-ancestor "$TAG" HEAD; then
+            echo "$TAG is already in $BASE: nothing to do."
+            echo "value=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git ls-remote --exit-code --heads origin "sync/$TAG" >/dev/null; then
+            echo "sync/$TAG already exists: its PR is pending."
+            echo "value=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "value=true" >> "$GITHUB_OUTPUT"
+
+      # ── Step 3: merge the release on a sync/<tag> branch ───────────────
+      # A conflict with the patch stops here: no PR, no image.
+      - name: Merge release
+        if: steps.todo.outputs.value == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898283+github-actions[bot]@users.noreply.github.com'
+
+          git switch -c "sync/$TAG"
+          if ! git merge --no-ff --no-edit -m "Merge upstream $TAG into $BASE" "$TAG"; then
+            echo "Conflicting files:"
+            git diff --name-only --diff-filter=U
+            git merge --abort
+            echo "::error::$TAG conflicts with the patch: merge it into $BASE by hand."
+            exit 1
+          fi
+
+          git push origin "sync/$TAG"
+
+      # ── Step 4: open the PR and turn on auto-merge ─────────────────────
+      # Merge commit, never squash: the upstream tag must stay in the history
+      # of `patched`, which is how patched-image.yml finds the version.
+      - name: Open PR with auto-merge
+        if: steps.todo.outputs.value == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PATCH_PR_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          url=$(gh pr create --base "$BASE" --head "sync/$TAG" \
+            --title "Merge upstream $TAG" \
+            --body "Upstream release $TAG merged into \`$BASE\`. Auto-merges once the patched image builds.")
+          gh pr merge "$url" --auto --merge
+          echo "PR: $url"
+
+      # ── Step 5: tell Discord if something failed ───────────────────────
+      - name: Notify Discord (failure)
+        if: failure()
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          TAG: ${{ steps.release.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then echo "::warning::DISCORD_WEBHOOK is not set"; exit 0; fi
+          msg="**jellyfin-patched**: sync failed${TAG:+ for $TAG}, no PR opened. $RUN_URL"
+          jq -n --arg c "$msg" '{username: "GitHub Actions", content: $c}' \
+            | curl -fsS -H 'Content-Type: application/json' -d @- "$WEBHOOK"

@@ -1,0 +1,131 @@
+name: Build patched image
+
+# Builds the Jellyfin image with our patch.
+#   - On a PR to `patched`: build only, to check the code compiles.
+#     Auto-merge waits for this check.
+#   - On a push to `patched`: build and publish <version>-patched to ghcr.
+on:
+  pull_request:
+    branches: [patched]
+  push:
+    branches: [patched]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Overwrite the image if it already exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: patched-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/pa-dross/jellyfin
+  UPSTREAM: https://github.com/jellyfin/jellyfin.git
+
+jobs:
+  patched-image:
+    if: github.repository == 'pa-dross/jellyfin'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # ── Step 1: which Jellyfin version is in this branch? ──────────────
+      # The highest upstream release tag the branch contains, e.g. v12.4 -> 12.4.
+      # Release tags only: version sort puts v12.0-rc7 above v12.0.
+      - name: Find Jellyfin version
+        id: version
+        run: |
+          git fetch --no-tags "$UPSTREAM" 'refs/tags/v*:refs/tags/v*'
+
+          tag=$(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname \
+            | grep -E '^v[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+            | head -n1)
+
+          if [ -z "$tag" ]; then
+            echo "::error::No upstream release tag in this branch."
+            exit 1
+          fi
+
+          echo "Jellyfin version: ${tag#v}"
+          echo "value=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── Step 2: publish or only build? ─────────────────────────────────
+      #   PR                        -> build only
+      #   image already on ghcr     -> build only (never overwrite, unless force)
+      #   otherwise                 -> build and publish
+      - name: Decide whether to publish
+        id: publish
+        env:
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            echo "Pull request: build only."
+            echo "value=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$FORCE" != "true" ] && docker buildx imagetools inspect "$IMAGE:$VERSION-patched" >/dev/null 2>&1; then
+            echo "$IMAGE:$VERSION-patched already exists: build only."
+            echo "value=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Build and publish $IMAGE:$VERSION-patched."
+          echo "value=true" >> "$GITHUB_OUTPUT"
+
+      # ── Step 3: build (and publish if step 2 said so) ───────────────────
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: patched/Dockerfile
+          platforms: linux/amd64
+          build-args: JELLYFIN_VERSION=${{ steps.version.outputs.value }}
+          push: ${{ steps.publish.outputs.value == 'true' }}
+          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.value }}-patched
+
+      # ── Step 4: tell Discord ────────────────────────────────────────────
+      # Missing webhook secret: warn, never fail.
+      - name: Notify Discord (image published)
+        if: success() && steps.publish.outputs.value == 'true'
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then echo "::warning::DISCORD_WEBHOOK is not set"; exit 0; fi
+          msg="**jellyfin-patched**: \`$IMAGE:$VERSION-patched\` published, Renovate will open the k8s-media MR."
+          jq -n --arg c "$msg" '{username: "GitHub Actions", content: $c}' \
+            | curl -fsS -H 'Content-Type: application/json' -d @- "$WEBHOOK"
+
+      - name: Notify Discord (failure)
+        if: failure()
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          VERSION: ${{ steps.version.outputs.value }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then echo "::warning::DISCORD_WEBHOOK is not set"; exit 0; fi
+          msg="**jellyfin-patched**: image build failed${VERSION:+ for $VERSION} ($GITHUB_EVENT_NAME), nothing published. $RUN_URL"
+          jq -n --arg c "$msg" '{username: "GitHub Actions", content: $c}' \
+            | curl -fsS -H 'Content-Type: application/json' -d @- "$WEBHOOK"
