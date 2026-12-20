@@ -32,6 +32,7 @@ using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Globalization;
+using MediaBrowser.Model.IO;
 using MediaBrowser.Model.Net;
 using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
@@ -45,7 +46,7 @@ namespace Jellyfin.Api.Controllers;
 /// Library Controller.
 /// </summary>
 [Route("")]
-public class LibraryController : BaseJellyfinApiController
+public partial class LibraryController : BaseJellyfinApiController
 {
     private readonly IProviderManager _providerManager;
     private readonly ISimilarItemsManager _similarItemsManager;
@@ -58,6 +59,7 @@ public class LibraryController : BaseJellyfinApiController
     private readonly ILibraryMonitor _libraryMonitor;
     private readonly ILogger<LibraryController> _logger;
     private readonly IServerConfigurationManager _serverConfigurationManager;
+    private readonly IFileSystem _fileSystem;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="LibraryController"/> class.
@@ -73,6 +75,7 @@ public class LibraryController : BaseJellyfinApiController
     /// <param name="libraryMonitor">Instance of the <see cref="ILibraryMonitor"/> interface.</param>
     /// <param name="logger">Instance of the <see cref="ILogger{LibraryController}"/> interface.</param>
     /// <param name="serverConfigurationManager">Instance of the <see cref="IServerConfigurationManager"/> interface.</param>
+    /// <param name="fileSystem">Instance of the <see cref="IFileSystem"/> interface.</param>
     public LibraryController(
         IProviderManager providerManager,
         ISimilarItemsManager similarItemsManager,
@@ -84,7 +87,8 @@ public class LibraryController : BaseJellyfinApiController
         ILocalizationManager localization,
         ILibraryMonitor libraryMonitor,
         ILogger<LibraryController> logger,
-        IServerConfigurationManager serverConfigurationManager)
+        IServerConfigurationManager serverConfigurationManager,
+        IFileSystem fileSystem)
     {
         _providerManager = providerManager;
         _similarItemsManager = similarItemsManager;
@@ -97,6 +101,7 @@ public class LibraryController : BaseJellyfinApiController
         _libraryMonitor = libraryMonitor;
         _logger = logger;
         _serverConfigurationManager = serverConfigurationManager;
+        _fileSystem = fileSystem;
     }
 
     /// <summary>
@@ -652,10 +657,43 @@ public class LibraryController : BaseJellyfinApiController
     {
         foreach (var item in dto.Updates)
         {
-            _libraryMonitor.ReportFileSystemChanged(item.Path ?? throw new ArgumentException("Item path can't be null."));
+            var path = item.Path ?? throw new ArgumentException("Item path can't be null.");
+
+            // Targeted add first, fall back to the library monitor (nearest known parent refresh)
+            var result = AddMediaPath(path, true, true);
+            if (result.Status is MediaAddStatusCreated or MediaAddStatusExists or MediaAddStatusReplaced)
+            {
+                _logger.LogInformation("Media update for {Path} handled as {Status} ({ItemPath})", path, result.Status, result.ItemPath);
+                continue;
+            }
+
+            _logger.LogDebug("Media update for {Path} falls back to library monitor: {Status} {Error}", path, result.Status, result.Error);
+            _libraryMonitor.ReportFileSystemChanged(path);
         }
 
         return NoContent();
+    }
+
+    /// <summary>
+    /// Directly adds new media paths to the library without refreshing the nearest known parent folder.
+    /// </summary>
+    /// <param name="dto">The media paths to add.</param>
+    /// <response code="200">Media add results returned.</response>
+    /// <returns>The per-path add results.</returns>
+    [HttpPost("Library/Media/Added")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<MediaAddResultDto> PostAddedMedia([FromBody, Required] MediaAddRequestDto dto)
+    {
+        var results = dto.Paths
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(path => AddMediaPath(path, dto.RefreshExisting, dto.RefreshNewItems))
+            .ToArray();
+
+        return new MediaAddResultDto
+        {
+            Results = results
+        };
     }
 
     /// <summary>
